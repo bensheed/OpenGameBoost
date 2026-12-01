@@ -36,6 +36,11 @@ SUPPORTED_GAMES: Dict[str, List[str]] = {
     "World of Warcraft": ["Wow.exe", "WowClassic.exe"],  # Verified: Blizzard
 }
 
+# Game Mode never pauses or memory-trims a supported game's executables.
+BUILTIN_PROTECTED_PROCESSES = frozenset(
+    name.lower() for names in SUPPORTED_GAMES.values() for name in names
+)
+
 
 class GameDetectorService:
     """Service to detect running games and trigger optimizations."""

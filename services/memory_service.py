@@ -3,7 +3,7 @@ Memory Service
 Manages memory optimization by flushing unused memory from processes.
 """
 import logging
-from typing import Optional, List, Tuple
+from typing import Optional, List, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -14,7 +14,9 @@ class MemoryService:
     def __init__(self):
         self.enabled = True
         self.auto_optimize = True  # Auto-optimize when games detected
-        self.exclude_processes: List[str] = []  # Processes to exclude from optimization
+        # Programs never trimmed (games and the user's protected apps)
+        self.exclude_processes: List[str] = []
+        self._excluded_lower: Set[str] = set()
         self._psutil_available = False
         self._ctypes_available = False
         self._kernel32 = None
@@ -118,7 +120,7 @@ class MemoryService:
                         continue
                     
                     # Skip excluded processes
-                    if name and name.lower() in [p.lower() for p in self.exclude_processes]:
+                    if name and name.lower() in self._excluded_lower:
                         continue
                     
                     if self.empty_working_set(pid):
@@ -160,8 +162,9 @@ class MemoryService:
         }
     
     def set_excluded_processes(self, processes: List[str]):
-        """Set list of processes to exclude from optimization."""
-        self.exclude_processes = processes
+        """Set the programs that must never be trimmed (games and the user's protected apps)."""
+        self.exclude_processes = list(processes)
+        self._excluded_lower = {name.lower() for name in self.exclude_processes if name}
     
     def get_top_memory_processes(self, limit: int = 10) -> List[dict]:
         """Get top memory-consuming processes."""

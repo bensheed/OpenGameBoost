@@ -4,6 +4,7 @@ A transparent, open-source alternative for Windows gaming optimization.
 """
 import sys
 import os
+import math
 import logging
 import threading
 from typing import Optional
@@ -39,7 +40,9 @@ except ImportError:
     from tkinter import ttk
 
 # Import services
-from config import Config
+from config import Config, add_protected_process, normalize_process_name
+from services.game_detector import BUILTIN_PROTECTED_PROCESSES, SUPPORTED_GAMES
+from services.suspend_service import LAUNCHER_GROUPS
 
 # Conditional imports for Windows-specific services
 if os.name == 'nt':
@@ -177,6 +180,13 @@ class OpenGameBoostApp:
     
     VERSION = "1.0.0"
     
+    # Window size in customtkinter's unscaled units (100% DPI). The height is
+    # derived from the content at startup, see _fit_window_to_content().
+    WINDOW_WIDTH = 520
+    MIN_WINDOW_WIDTH = 500
+    # Room for the title bar and window border, which geometry() does not include.
+    WINDOW_FRAME_ALLOWANCE = 40
+    
     def __init__(self):
         self.config = Config()
         self.game_mode_active = False
@@ -196,7 +206,8 @@ class OpenGameBoostApp:
         self.power_card = None
         self.registry_card = None
         self.game_card = None
-        
+        self.protection_window = None
+
         # Initialize services (Windows only)
         if os.name == 'nt':
             self.suspend_service = SuspendService()
@@ -242,7 +253,42 @@ class OpenGameBoostApp:
         
         if self.registry_service:
             self.registry_service.enabled = self.config.get("registry", "enabled", True)
+
+        self._apply_protection()
+
+    def _user_protected_apps(self) -> list:
+        """Programs the user added to the protected list."""
+        apps = self.config.get("protection", "processes", [])
+        return [name for name in apps if isinstance(name, str)] if isinstance(apps, list) else []
+
+    def _kept_launchers(self) -> list:
+        """Launchers the user keeps running even when Suspend Launchers is on."""
+        kept = self.config.get("game_mode", "launchers_kept_running", [])
+        return [name for name in kept if isinstance(name, str)] if isinstance(kept, list) else []
     
+    def _apply_protection(self):
+        """Tell the services which programs and launchers to leave alone."""
+        protected = set(BUILTIN_PROTECTED_PROCESSES)
+        protected.update(name.lower() for name in self._user_protected_apps())
+
+        if self.suspend_service:
+            self.suspend_service.set_protected_processes(protected)
+            self.suspend_service.set_kept_launchers(self._kept_launchers())
+
+        if self.memory_service:
+            self.memory_service.set_excluded_processes(sorted(protected))
+
+    def _save_setting(self, section: str, key: str, value):
+        """Save one setting to config.json straight away."""
+        self.config.set(section, key, value)
+        self.config.save()
+
+    def _setting_var(self, key: str, default: bool):
+        """A Game Mode toggle that starts from, and saves to, config.json."""
+        var = ctk.BooleanVar(value=bool(self.config.get("game_mode", key, default)))
+        var.trace_add("write", lambda *_: self._save_setting("game_mode", key, var.get()))
+        return var
+
     def _setup_ui(self):
         """Set up the main UI window."""
         if CTK_AVAILABLE:
@@ -251,8 +297,6 @@ class OpenGameBoostApp:
             
             self.root = ctk.CTk()
             self.root.title("OpenGameBoost")
-            self.root.geometry("520x620")
-            self.root.minsize(500, 600)
             self.root.configure(fg_color="#0a0a12")
             
             # Set window icon (if available)
@@ -265,8 +309,9 @@ class OpenGameBoostApp:
             self.root.grid_columnconfigure(0, weight=1)
             self.root.grid_rowconfigure(1, weight=1)
             
-            # Create the focused UI
+            # Create the focused UI, then size the window to fit it
             self._create_main_ui()
+            self._fit_window_to_content()
         else:
             # Fallback to basic tkinter
             self.root = tk.Tk()
@@ -275,32 +320,104 @@ class OpenGameBoostApp:
             label = tk.Label(self.root, text="OpenGameBoost - Install customtkinter for full UI")
             label.pack(pady=20)
     
+    def _fit_window_to_content(self):
+        """Size the window to the height its content needs, capped to the usable
+        screen height, and center it on the screen.
+        
+        Units: customtkinter scales the width/height given to geometry() by the
+        window scaling factor (the Windows display scale, e.g. 1.5 at 150%), while
+        winfo_reqheight() and the work area are in physical pixels. Physical values
+        are divided by the scaling before they are passed to geometry().
+        """
+        root = self.root
+        root.update_idletasks()
+        scaling = ctk.ScalingTracker.get_window_scaling(root)
+        
+        needed = math.ceil(root.winfo_reqheight() / scaling)
+        left, top, right, bottom = self._get_work_area()
+        frame = round(self.WINDOW_FRAME_ALLOWANCE * scaling)
+        available = int((bottom - top - frame) / scaling)
+        height = max(1, min(needed, available))
+        width = self.WINDOW_WIDTH
+        
+        root.minsize(self.MIN_WINDOW_WIDTH, height)
+        
+        # The +x+y offsets are not scaled by customtkinter: they are physical pixels.
+        x = left + max(0, (right - left - round(width * scaling)) // 2)
+        y = top + max(0, (bottom - top - round(height * scaling) - frame) // 2)
+        root.geometry(f"{width}x{height}+{x}+{y}")
+        
+        if needed > available:
+            logger.warning(
+                f"Screen too short for the full window: need {needed}px, "
+                f"have {available}px (scaling {scaling:g})"
+            )
+    
+    def _get_work_area(self):
+        """Return (left, top, right, bottom) of the usable screen area in physical
+        pixels: the monitor's work area (excluding the taskbar) on Windows, the
+        whole screen elsewhere."""
+        if sys.platform.startswith("win"):
+            try:
+                import ctypes
+                from ctypes import wintypes
+                
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+                
+                # A private WinDLL instance, so setting argtypes/restype here does not
+                # change the shared ctypes.windll.user32 that customtkinter also uses.
+                user32 = ctypes.WinDLL("user32")
+                user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+                user32.MonitorFromWindow.restype = wintypes.HMONITOR
+                user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+                user32.GetMonitorInfoW.restype = wintypes.BOOL
+                
+                # Same monitor lookup customtkinter uses for its DPI scaling
+                monitor = user32.MonitorFromWindow(self.root.winfo_id(), 2)  # MONITOR_DEFAULTTONEAREST
+                info = MONITORINFO()
+                info.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                    work = info.rcWork
+                    return work.left, work.top, work.right, work.bottom
+            except Exception as e:
+                logger.warning(f"Could not read the monitor work area: {e}")
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+    
     def _create_main_ui(self):
         """Create the main focused UI - Game Mode with toggles."""
+        # Vertical spacing is kept tight so the whole window fits on short screens
+        # (768 px laptops, or 1080p at 150% scaling). Labels get an explicit height
+        # close to their text height: CTkLabel defaults to 28 px, which is taller than
+        # most of the small text here. A label never shrinks below its text, so these
+        # heights cannot clip text.
+
         # Main container
         main_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        main_frame.pack(fill="both", expand=True, padx=20, pady=20)
+        main_frame.pack(fill="both", expand=True, padx=20, pady=(14, 12))
         
         # === LOGO SECTION ===
         logo_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
-        logo_frame.pack(pady=(10, 15))
+        logo_frame.pack()
         
         # Logo icon
         logo = ctk.CTkLabel(
             logo_frame, text="⚡", font=("Segoe UI", 36),
-            text_color="#00d4ff"
+            text_color="#00d4ff", height=40
         )
         logo.pack()
         
         title = ctk.CTkLabel(
             logo_frame, text="OpenGameBoost",
-            font=("Segoe UI", 18, "bold"), text_color="#ffffff"
+            font=("Segoe UI", 18, "bold"), text_color="#ffffff",
+            height=24
         )
-        title.pack(pady=(2, 0))
+        title.pack()
         
         subtitle = ctk.CTkLabel(
             logo_frame, text="Open Source Gaming Optimizer",
-            font=("Segoe UI", 10), text_color="#666666"
+            font=("Segoe UI", 10), text_color="#666666", height=16
         )
         subtitle.pack()
         
@@ -316,41 +433,57 @@ class OpenGameBoostApp:
             corner_radius=10,
             command=self._toggle_game_mode
         )
-        self.game_mode_btn.pack(pady=(8, 15))
+        self.game_mode_btn.pack(pady=(14, 8))
         
         # Status indicator
         self.status_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
-        self.status_frame.pack(pady=(0, 20))
+        self.status_frame.pack(pady=(0, 14))
         
         self.status_indicator = ctk.CTkLabel(
             self.status_frame, text="●", font=("Segoe UI", 14),
-            text_color="#666666"
+            text_color="#666666", height=20
         )
         self.status_indicator.pack(side="left", padx=(0, 8))
         
         self.status_text = ctk.CTkLabel(
             self.status_frame, text="Ready",
-            font=("Segoe UI", 12), text_color="#888888"
+            font=("Segoe UI", 12), text_color="#888888", height=20
         )
         self.status_text.pack(side="left")
         
         # === TWO COLUMN LAYOUT FOR TOGGLES ===
         columns_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
-        columns_frame.pack(fill="x", pady=(10, 15))
+        columns_frame.pack(fill="x")
         columns_frame.grid_columnconfigure((0, 1), weight=1)
         
         # --- LEFT COLUMN: GAME MODE MODULES ---
         left_frame = ctk.CTkFrame(columns_frame, fg_color="#12121e", corner_radius=12)
         left_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         
+        left_header = ctk.CTkFrame(left_frame, fg_color="transparent")
+        left_header.pack(fill="x", padx=15, pady=(10, 6))
+
+        # Same height as the link button, and as the ADVANCED title, so the
+        # toggle rows of both columns line up
         left_title = ctk.CTkLabel(
-            left_frame, text="GAME MODE",
-            font=("Segoe UI", 9, "bold"), text_color="#666666"
+            left_header, text="GAME MODE",
+            font=("Segoe UI", 9, "bold"), text_color="#666666", height=20
         )
-        left_title.pack(anchor="w", padx=15, pady=(12, 8))
+        left_title.pack(side="left")
+
+        # Opens the protected apps and launcher choices
+        protect_link = ctk.CTkButton(
+            left_header, text="Protected apps ›",
+            width=10, height=20,
+            font=("Segoe UI", 9, "bold"),
+            fg_color="transparent", hover_color="#1a1a2e",
+            text_color="#00d4ff",
+            command=self._open_protection_window
+        )
+        protect_link.pack(side="right")
         
         # Toggle: Suspend Explorer
-        self.suspend_explorer_var = ctk.BooleanVar(value=True)
+        self.suspend_explorer_var = self._setting_var("suspend_explorer", True)
         self._create_toggle_row_compact(
             left_frame, "Suspend Explorer",
             self.suspend_explorer_var,
@@ -358,7 +491,7 @@ class OpenGameBoostApp:
         )
         
         # Toggle: Suspend Browsers
-        self.suspend_browsers_var = ctk.BooleanVar(value=True)
+        self.suspend_browsers_var = self._setting_var("suspend_browsers", True)
         self._create_toggle_row_compact(
             left_frame, "Suspend Browsers",
             self.suspend_browsers_var,
@@ -366,15 +499,15 @@ class OpenGameBoostApp:
         )
         
         # Toggle: Suspend Launchers
-        self.suspend_launchers_var = ctk.BooleanVar(value=True)
+        self.suspend_launchers_var = self._setting_var("suspend_launchers", False)
         self._create_toggle_row_compact(
             left_frame, "Suspend Launchers",
             self.suspend_launchers_var,
-            desc="Pause Steam, Epic, etc."
+            desc="Off by default: can stop games launching"
         )
         
         # Toggle: Memory Optimization
-        self.memory_opt_var = ctk.BooleanVar(value=True)
+        self.memory_opt_var = self._setting_var("memory_optimization", True)
         self._create_toggle_row_compact(
             left_frame, "Memory Optimization",
             self.memory_opt_var,
@@ -388,12 +521,12 @@ class OpenGameBoostApp:
         
         right_title = ctk.CTkLabel(
             right_frame, text="ADVANCED",
-            font=("Segoe UI", 9, "bold"), text_color="#666666"
+            font=("Segoe UI", 9, "bold"), text_color="#666666", height=20
         )
-        right_title.pack(anchor="w", padx=15, pady=(12, 8))
+        right_title.pack(anchor="w", padx=15, pady=(10, 6))
         
         # Toggle: Power Optimization
-        self.power_opt_var = ctk.BooleanVar(value=True)
+        self.power_opt_var = self._setting_var("high_performance_power", True)
         self._create_toggle_row_compact(
             right_frame, "High Perf. Power",
             self.power_opt_var,
@@ -401,7 +534,7 @@ class OpenGameBoostApp:
         )
         
         # Toggle: Network Optimization
-        self.network_opt_var = ctk.BooleanVar(value=False)
+        self.network_opt_var = self._setting_var("network_tweaks", False)
         self._create_toggle_row_compact(
             right_frame, "Network Tweaks",
             self.network_opt_var,
@@ -409,7 +542,7 @@ class OpenGameBoostApp:
         )
         
         # Toggle: GPU & Registry Tweaks
-        self.registry_opt_var = ctk.BooleanVar(value=False)
+        self.registry_opt_var = self._setting_var("gpu_priority", False)
         self._create_toggle_row_compact(
             right_frame, "GPU Priority",
             self.registry_opt_var,
@@ -417,7 +550,9 @@ class OpenGameBoostApp:
         )
         
         # Toggle: Auto Game Detection
-        self.game_detect_var = ctk.BooleanVar(value=False)
+        self.game_detect_var = ctk.BooleanVar(
+            value=bool(self.config.get("game_detector", "enabled", False))
+        )
         self._create_toggle_row_compact(
             right_frame, "Auto Detection",
             self.game_detect_var,
@@ -428,42 +563,42 @@ class OpenGameBoostApp:
         
         # === SYSTEM INFO SECTION ===
         info_frame = ctk.CTkFrame(main_frame, fg_color="#12121e", corner_radius=10)
-        info_frame.pack(fill="x", pady=(15, 10))
+        info_frame.pack(fill="x", pady=(10, 0))
         info_frame.grid_columnconfigure((0, 1, 2), weight=1)
         
         # Memory info
         self.mem_label = ctk.CTkLabel(
             info_frame, text="Memory: --", font=("Segoe UI", 10),
-            text_color="#888888"
+            text_color="#888888", height=20
         )
-        self.mem_label.grid(row=0, column=0, padx=10, pady=10)
+        self.mem_label.grid(row=0, column=0, padx=10, pady=6)
         
         # Power info
         self.power_label = ctk.CTkLabel(
             info_frame, text="Power: --", font=("Segoe UI", 10),
-            text_color="#888888"
+            text_color="#888888", height=20
         )
-        self.power_label.grid(row=0, column=1, padx=10, pady=10)
+        self.power_label.grid(row=0, column=1, padx=10, pady=6)
         
         # System type
         self.system_label = ctk.CTkLabel(
             info_frame, text="System: --", font=("Segoe UI", 10),
-            text_color="#888888"
+            text_color="#888888", height=20
         )
-        self.system_label.grid(row=0, column=2, padx=10, pady=10)
+        self.system_label.grid(row=0, column=2, padx=10, pady=6)
         
         # Update system info
         self._update_system_info()
         
         # === FOOTER ===
         footer = ctk.CTkFrame(main_frame, fg_color="transparent")
-        footer.pack(side="bottom", fill="x", pady=(10, 0))
+        footer.pack(side="bottom", fill="x", pady=(12, 0))
         
         # Copy specs button
         specs_btn = ctk.CTkButton(
             footer,
             text="📋 Copy System Specs",
-            width=200, height=35,
+            width=200, height=32,
             font=("Segoe UI", 11),
             fg_color="transparent",
             hover_color="#1a1a2e",
@@ -472,11 +607,11 @@ class OpenGameBoostApp:
             border_color="#333344",
             command=self._copy_specs
         )
-        specs_btn.pack(pady=(0, 10))
+        specs_btn.pack(pady=(0, 6))
         
         version_label = ctk.CTkLabel(
             footer, text=f"v{self.VERSION} • Open Source • MIT License",
-            font=("Segoe UI", 9), text_color="#444444"
+            font=("Segoe UI", 9), text_color="#444444", height=16
         )
         version_label.pack()
     
@@ -485,7 +620,7 @@ class OpenGameBoostApp:
                                     command: callable = None, desc: str = None):
         """Create a compact toggle row with title and optional description."""
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=15, pady=(0, 12 if last else 5))
+        row.pack(fill="x", padx=15, pady=(0, 12 if last else 8))
         
         text_frame = ctk.CTkFrame(row, fg_color="transparent")
         text_frame.pack(side="left", fill="x", expand=True)
@@ -493,7 +628,7 @@ class OpenGameBoostApp:
         title_label = ctk.CTkLabel(
             text_frame, text=title,
             font=("Segoe UI", 11), text_color="#ffffff",
-            anchor="w"
+            anchor="w", height=18
         )
         title_label.pack(anchor="w")
         
@@ -501,7 +636,7 @@ class OpenGameBoostApp:
             desc_label = ctk.CTkLabel(
                 text_frame, text=desc,
                 font=("Segoe UI", 8), text_color="#555555",
-                anchor="w"
+                anchor="w", height=14
             )
             desc_label.pack(anchor="w")
         
@@ -516,9 +651,222 @@ class OpenGameBoostApp:
         )
         toggle.pack(side="right")
     
+    # === PROTECTED APPS WINDOW ===
+
+    def _open_protection_window(self):
+        """Open the window for protected apps and launcher choices."""
+        if self.protection_window is not None and self.protection_window.winfo_exists():
+            self.protection_window.focus()
+            return
+
+        win = ctk.CTkToplevel(self.root)
+        win.title("Protected Apps")
+        win.geometry("460x580")
+        win.minsize(420, 520)
+        win.configure(fg_color="#0a0a12")
+        win.transient(self.root)
+        self.protection_window = win
+
+        tabs = ctk.CTkTabview(
+            win, fg_color="#12121e",
+            segmented_button_selected_color="#0090b0",
+            segmented_button_selected_hover_color="#00a8cc",
+        )
+        tabs.pack(fill="both", expand=True, padx=15, pady=(5, 15))
+        self._build_apps_tab(tabs.add("Apps"))
+        self._build_launchers_tab(tabs.add("Launchers"))
+
+        # CTkToplevel can open behind the main window on Windows
+        win.after(150, lambda: (win.lift(), win.focus()))
+
+    def _section_label(self, parent, text: str):
+        """A small grey heading, matching the main window's section titles."""
+        label = ctk.CTkLabel(
+            parent, text=text,
+            font=("Segoe UI", 9, "bold"), text_color="#666666"
+        )
+        label.pack(anchor="w", padx=10, pady=(12, 4))
+
+    def _build_apps_tab(self, parent):
+        """Protected apps: never paused, never memory-trimmed."""
+        intro = ctk.CTkLabel(
+            parent,
+            text=("Game Mode never pauses these programs or trims their memory. "
+                  "Add games that aren't detected automatically, and apps you use "
+                  "while playing, like Discord or OBS."),
+            font=("Segoe UI", 11), text_color="#aaaaaa",
+            wraplength=380, justify="left", anchor="w"
+        )
+        intro.pack(anchor="w", fill="x", padx=10, pady=(5, 10))
+
+        add_row = ctk.CTkFrame(parent, fg_color="transparent")
+        add_row.pack(fill="x", padx=10)
+
+        self.protect_entry = ctk.CTkComboBox(
+            add_row, values=self._running_process_names(),
+            font=("Segoe UI", 11), border_color="#333344",
+            button_color="#333344", button_hover_color="#444455"
+        )
+        self.protect_entry.set("")
+        self.protect_entry.pack(side="left", fill="x", expand=True)
+        self.protect_entry.bind("<Return>", lambda _event: self._add_protected_app())
+
+        add_btn = ctk.CTkButton(
+            add_row, text="Add", width=70,
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#00d4ff", hover_color="#00a8cc", text_color="#000000",
+            command=self._add_protected_app
+        )
+        add_btn.pack(side="left", padx=(8, 0))
+
+        self.protect_message = ctk.CTkLabel(
+            parent, text="Pick a running app, or type its .exe name.",
+            font=("Segoe UI", 9), text_color="#666666", anchor="w"
+        )
+        self.protect_message.pack(anchor="w", padx=10, pady=(2, 0))
+
+        self._section_label(parent, "YOUR APPS")
+        self.protected_list_frame = ctk.CTkScrollableFrame(
+            parent, fg_color="#0a0a12", height=140
+        )
+        self.protected_list_frame.pack(fill="x", padx=10)
+        self._refresh_protected_list()
+
+        self._section_label(parent, "ALWAYS PROTECTED")
+        games = ctk.CTkLabel(
+            parent,
+            text="Supported games: " + ", ".join(sorted(SUPPORTED_GAMES, key=str.lower)) + ".",
+            font=("Segoe UI", 10), text_color="#888888",
+            wraplength=380, justify="left", anchor="w"
+        )
+        games.pack(anchor="w", fill="x", padx=10)
+
+    def _build_launchers_tab(self, parent):
+        """Which launchers Suspend Launchers pauses."""
+        intro = ctk.CTkLabel(
+            parent,
+            text=("Suspend Launchers is off by default, because a paused launcher "
+                  "can't start games. When it's on, Game Mode pauses the launchers "
+                  "ticked here. Untick any launcher your games need."),
+            font=("Segoe UI", 11), text_color="#aaaaaa",
+            wraplength=380, justify="left", anchor="w"
+        )
+        intro.pack(anchor="w", fill="x", padx=10, pady=(5, 10))
+
+        kept = set(self._kept_launchers())
+        for launcher in LAUNCHER_GROUPS:
+            var = ctk.BooleanVar(value=launcher not in kept)
+            checkbox = ctk.CTkCheckBox(
+                parent, text=launcher, variable=var,
+                font=("Segoe UI", 11), text_color="#ffffff",
+                fg_color="#00d4ff", hover_color="#00a8cc",
+                checkmark_color="#000000", border_color="#555566",
+                command=lambda name=launcher, v=var: self._set_launcher_paused(name, v.get())
+            )
+            checkbox.pack(anchor="w", padx=15, pady=4)
+
+    def _running_process_names(self) -> list:
+        """Names of running programs, for the add box's drop-down."""
+        try:
+            import psutil
+            names = {
+                proc.info["name"] for proc in psutil.process_iter(["name"])
+                if proc.info.get("name")
+            }
+        except Exception:
+            return []
+        return sorted(
+            (name for name in names
+             if name.lower().endswith(".exe")
+             and name.lower() not in BUILTIN_PROTECTED_PROCESSES),
+            key=str.lower
+        )
+
+    def _refresh_protected_list(self):
+        """Redraw the user's protected apps."""
+        frame = self.protected_list_frame
+        for child in frame.winfo_children():
+            child.destroy()
+
+        apps = self._user_protected_apps()
+        if not apps:
+            empty = ctk.CTkLabel(
+                frame, text="Nothing added yet.",
+                font=("Segoe UI", 11), text_color="#555555"
+            )
+            empty.pack(anchor="w", padx=5, pady=5)
+            return
+
+        for name in apps:
+            row = ctk.CTkFrame(frame, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+            label = ctk.CTkLabel(
+                row, text=name, font=("Segoe UI", 11),
+                text_color="#ffffff", anchor="w"
+            )
+            label.pack(side="left", padx=5)
+            remove_btn = ctk.CTkButton(
+                row, text="Remove", width=70, height=24,
+                font=("Segoe UI", 10),
+                fg_color="transparent", hover_color="#1a1a2e",
+                text_color="#ff6666", border_width=1, border_color="#333344",
+                command=lambda n=name: self._remove_protected_app(n)
+            )
+            remove_btn.pack(side="right", padx=5)
+
+    def _set_protect_message(self, text: str, error: bool = False):
+        """Show a short note under the add box."""
+        self.protect_message.configure(
+            text=text, text_color="#ff6666" if error else "#00d4ff"
+        )
+
+    def _add_protected_app(self):
+        """Add the program in the add box to the protected list."""
+        name = normalize_process_name(self.protect_entry.get())
+        if not name:
+            self._set_protect_message("Pick or type a program first.", error=True)
+            return
+        if name.lower() in BUILTIN_PROTECTED_PROCESSES:
+            self._set_protect_message(f"{name} is a supported game, so it's already protected.")
+            return
+
+        apps = self._user_protected_apps()
+        if not add_protected_process(apps, name):
+            self._set_protect_message(f"{name} is already on the list.")
+            return
+
+        self._save_protected_apps(apps)
+        self.protect_entry.set("")
+        self._set_protect_message(f"Added {name}. Game Mode will leave it alone.")
+
+    def _remove_protected_app(self, name: str):
+        """Take a program off the protected list."""
+        apps = [app for app in self._user_protected_apps() if app.lower() != name.lower()]
+        self._save_protected_apps(apps)
+        self._set_protect_message(f"Removed {name}.")
+
+    def _save_protected_apps(self, apps: list):
+        """Save the protected list and apply it to the services."""
+        self._save_setting("protection", "processes", apps)
+        self._apply_protection()
+        self._refresh_protected_list()
+
+    def _set_launcher_paused(self, launcher: str, paused: bool):
+        """Choose whether Suspend Launchers pauses this launcher."""
+        kept = [name for name in self._kept_launchers() if name != launcher]
+        if not paused:
+            kept.append(launcher)
+        self._save_setting("game_mode", "launchers_kept_running", kept)
+        self._apply_protection()
+
     def _toggle_game_detection(self):
         """Toggle auto game detection on/off."""
-        if self.game_detect_var.get():
+        enabled = self.game_detect_var.get()
+        self._save_setting("game_detector", "enabled", enabled)
+        if self.game_detector:
+            self.game_detector.enabled = enabled
+
+        if enabled:
             # Enable game detection
             if self.game_detector:
                 self.game_detector.on_game_detected = self._on_game_detected

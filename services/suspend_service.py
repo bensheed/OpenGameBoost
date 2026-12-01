@@ -17,26 +17,21 @@ BROWSER_PROCESSES = [
     "chrome_crashpad_handler.exe", "firefox_crashpad_handler.exe",
 ]
 
-LAUNCHER_PROCESSES = [
-    # Steam
-    "steam.exe", "steamwebhelper.exe", "steamservice.exe",
-    # Epic Games
-    "EpicGamesLauncher.exe", "EpicWebHelper.exe",
-    # Battle.net
-    "Battle.net.exe", "Agent.exe",
-    # EA
-    "EADesktop.exe", "EABackgroundService.exe", "Origin.exe",
-    # Ubisoft
-    "UbisoftConnect.exe", "upc.exe",
-    # GOG
-    "GalaxyClient.exe", "GalaxyClientService.exe",
-    # Xbox
-    "XboxPcApp.exe", "XboxPcAppFT.exe",
-    # Rockstar
-    "Rockstar-Launcher.exe",
-    # Riot
-    "RiotClientServices.exe",
-]
+# Launchers by name. Each one's processes are paused or kept running together,
+# so keeping "Steam" running keeps all of Steam's helpers running too.
+LAUNCHER_GROUPS: Dict[str, List[str]] = {
+    "Steam": ["steam.exe", "steamwebhelper.exe", "steamservice.exe"],
+    "Epic Games": ["EpicGamesLauncher.exe", "EpicWebHelper.exe"],
+    "Battle.net": ["Battle.net.exe", "Agent.exe"],
+    "EA app": ["EADesktop.exe", "EABackgroundService.exe", "Origin.exe"],
+    "Ubisoft Connect": ["UbisoftConnect.exe", "upc.exe"],
+    "GOG Galaxy": ["GalaxyClient.exe", "GalaxyClientService.exe"],
+    "Xbox app": ["XboxPcApp.exe", "XboxPcAppFT.exe"],
+    "Rockstar Games Launcher": ["Rockstar-Launcher.exe"],
+    "Riot Client": ["RiotClientServices.exe"],
+}
+
+LAUNCHER_PROCESSES = [name for names in LAUNCHER_GROUPS.values() for name in names]
 
 BACKGROUND_PROCESSES = [
     # Communication apps
@@ -60,11 +55,16 @@ class SuspendService:
         self.enabled = True
         self.should_suspend_explorer = True
         self.should_suspend_browsers = True
-        self.should_suspend_launchers = True
+        self.should_suspend_launchers = False  # Off by default: a paused launcher can't start games
         self.should_suspend_background = False  # Optional, off by default
-        
+
         self._suspended_pids: Set[int] = set()
         self._explorer_pid: Optional[int] = None
+
+        # Lowercase names of programs that are never suspended
+        self._protected: Set[str] = set()
+        # Launcher names (keys of LAUNCHER_GROUPS) kept running when launchers are suspended
+        self._kept_launchers: Set[str] = set()
         
         # Try to import required modules
         self._psutil_available = False
@@ -161,13 +161,34 @@ class SuspendService:
             logger.error(f"Error resuming PID {pid}: {e}")
             return False
     
+    def set_protected_processes(self, process_names) -> None:
+        """Set the programs that must never be suspended (games and the user's protected apps)."""
+        self._protected = {name.lower() for name in process_names if name}
+
+    def set_kept_launchers(self, launcher_names) -> None:
+        """Set the launchers (by name, e.g. "Steam") to keep running when launchers are suspended."""
+        self._kept_launchers = set(launcher_names)
+
+    def is_protected(self, process_name: Optional[str]) -> bool:
+        """Return True if the given program must never be suspended."""
+        return bool(process_name) and process_name.lower() in self._protected
+
+    def get_launchers_to_suspend(self) -> List[str]:
+        """Process names of every launcher the user hasn't chosen to keep running."""
+        return [
+            name
+            for launcher, names in LAUNCHER_GROUPS.items()
+            if launcher not in self._kept_launchers
+            for name in names
+        ]
+
     def _get_pids_by_name(self, process_names: List[str]) -> List[int]:
-        """Get all PIDs matching the given process names."""
+        """Get all PIDs matching the given process names, skipping protected programs."""
         if not self._psutil_available:
             return []
-        
+
         pids = []
-        names_lower = [n.lower() for n in process_names]
+        names_lower = {n.lower() for n in process_names} - self._protected
         
         try:
             for proc in self._psutil.process_iter(['pid', 'name']):
@@ -188,7 +209,11 @@ class SuspendService:
         """
         if not self._psutil_available:
             return False
-        
+
+        if self.is_protected('explorer.exe'):
+            logger.info("Not suspending explorer.exe: it's on the protected list")
+            return False
+
         try:
             for proc in self._psutil.process_iter(['pid', 'name']):
                 try:
@@ -230,10 +255,10 @@ class SuspendService:
         return results
     
     def suspend_launchers(self) -> Dict[str, int]:
-        """Suspend all game launcher processes."""
+        """Suspend game launchers, except those the user keeps running."""
         results = {"suspended": 0, "failed": 0}
-        
-        pids = self._get_pids_by_name(LAUNCHER_PROCESSES)
+
+        pids = self._get_pids_by_name(self.get_launchers_to_suspend())
         for pid in pids:
             if self._suspend_process(pid):
                 results["suspended"] += 1
@@ -336,19 +361,20 @@ class SuspendService:
             "launchers": [],
             "background": [],
         }
-        
+        launchers_lower = {p.lower() for p in self.get_launchers_to_suspend()}
+
         try:
             for proc in self._psutil.process_iter(['name']):
                 try:
                     name = proc.info['name']
-                    if not name:
+                    if not name or self.is_protected(name):
                         continue
                     name_lower = name.lower()
-                    
+
                     if name_lower in [p.lower() for p in BROWSER_PROCESSES]:
                         if name not in result["browsers"]:
                             result["browsers"].append(name)
-                    elif name_lower in [p.lower() for p in LAUNCHER_PROCESSES]:
+                    elif name_lower in launchers_lower:
                         if name not in result["launchers"]:
                             result["launchers"].append(name)
                     elif name_lower in [p.lower() for p in BACKGROUND_PROCESSES]:
