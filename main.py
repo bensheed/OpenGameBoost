@@ -4,6 +4,7 @@ A transparent, open-source alternative for Windows gaming optimization.
 """
 import sys
 import os
+import math
 import logging
 import threading
 from typing import Optional
@@ -179,6 +180,13 @@ class OpenGameBoostApp:
     
     VERSION = "1.0.0"
     
+    # Window size in customtkinter's unscaled units (100% DPI). The height is
+    # derived from the content at startup, see _fit_window_to_content().
+    WINDOW_WIDTH = 520
+    MIN_WINDOW_WIDTH = 500
+    # Room for the title bar and window border, which geometry() does not include.
+    WINDOW_FRAME_ALLOWANCE = 40
+    
     def __init__(self):
         self.config = Config()
         self.game_mode_active = False
@@ -289,8 +297,6 @@ class OpenGameBoostApp:
             
             self.root = ctk.CTk()
             self.root.title("OpenGameBoost")
-            self.root.geometry("520x620")
-            self.root.minsize(500, 600)
             self.root.configure(fg_color="#0a0a12")
             
             # Set window icon (if available)
@@ -303,8 +309,9 @@ class OpenGameBoostApp:
             self.root.grid_columnconfigure(0, weight=1)
             self.root.grid_rowconfigure(1, weight=1)
             
-            # Create the focused UI
+            # Create the focused UI, then size the window to fit it
             self._create_main_ui()
+            self._fit_window_to_content()
         else:
             # Fallback to basic tkinter
             self.root = tk.Tk()
@@ -313,32 +320,104 @@ class OpenGameBoostApp:
             label = tk.Label(self.root, text="OpenGameBoost - Install customtkinter for full UI")
             label.pack(pady=20)
     
+    def _fit_window_to_content(self):
+        """Size the window to the height its content needs, capped to the usable
+        screen height, and center it on the screen.
+        
+        Units: customtkinter scales the width/height given to geometry() by the
+        window scaling factor (the Windows display scale, e.g. 1.5 at 150%), while
+        winfo_reqheight() and the work area are in physical pixels. Physical values
+        are divided by the scaling before they are passed to geometry().
+        """
+        root = self.root
+        root.update_idletasks()
+        scaling = ctk.ScalingTracker.get_window_scaling(root)
+        
+        needed = math.ceil(root.winfo_reqheight() / scaling)
+        left, top, right, bottom = self._get_work_area()
+        frame = round(self.WINDOW_FRAME_ALLOWANCE * scaling)
+        available = int((bottom - top - frame) / scaling)
+        height = max(1, min(needed, available))
+        width = self.WINDOW_WIDTH
+        
+        root.minsize(self.MIN_WINDOW_WIDTH, height)
+        
+        # The +x+y offsets are not scaled by customtkinter: they are physical pixels.
+        x = left + max(0, (right - left - round(width * scaling)) // 2)
+        y = top + max(0, (bottom - top - round(height * scaling) - frame) // 2)
+        root.geometry(f"{width}x{height}+{x}+{y}")
+        
+        if needed > available:
+            logger.warning(
+                f"Screen too short for the full window: need {needed}px, "
+                f"have {available}px (scaling {scaling:g})"
+            )
+    
+    def _get_work_area(self):
+        """Return (left, top, right, bottom) of the usable screen area in physical
+        pixels: the monitor's work area (excluding the taskbar) on Windows, the
+        whole screen elsewhere."""
+        if sys.platform.startswith("win"):
+            try:
+                import ctypes
+                from ctypes import wintypes
+                
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+                
+                # A private WinDLL instance, so setting argtypes/restype here does not
+                # change the shared ctypes.windll.user32 that customtkinter also uses.
+                user32 = ctypes.WinDLL("user32")
+                user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+                user32.MonitorFromWindow.restype = wintypes.HMONITOR
+                user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+                user32.GetMonitorInfoW.restype = wintypes.BOOL
+                
+                # Same monitor lookup customtkinter uses for its DPI scaling
+                monitor = user32.MonitorFromWindow(self.root.winfo_id(), 2)  # MONITOR_DEFAULTTONEAREST
+                info = MONITORINFO()
+                info.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                    work = info.rcWork
+                    return work.left, work.top, work.right, work.bottom
+            except Exception as e:
+                logger.warning(f"Could not read the monitor work area: {e}")
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+    
     def _create_main_ui(self):
         """Create the main focused UI - Game Mode with toggles."""
+        # Vertical spacing is kept tight so the whole window fits on short screens
+        # (768 px laptops, or 1080p at 150% scaling). Labels get an explicit height
+        # close to their text height: CTkLabel defaults to 28 px, which is taller than
+        # most of the small text here. A label never shrinks below its text, so these
+        # heights cannot clip text.
+
         # Main container
         main_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        main_frame.pack(fill="both", expand=True, padx=20, pady=20)
+        main_frame.pack(fill="both", expand=True, padx=20, pady=(14, 12))
         
         # === LOGO SECTION ===
         logo_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
-        logo_frame.pack(pady=(10, 15))
+        logo_frame.pack()
         
         # Logo icon
         logo = ctk.CTkLabel(
             logo_frame, text="⚡", font=("Segoe UI", 36),
-            text_color="#00d4ff"
+            text_color="#00d4ff", height=40
         )
         logo.pack()
         
         title = ctk.CTkLabel(
             logo_frame, text="OpenGameBoost",
-            font=("Segoe UI", 18, "bold"), text_color="#ffffff"
+            font=("Segoe UI", 18, "bold"), text_color="#ffffff",
+            height=24
         )
-        title.pack(pady=(2, 0))
+        title.pack()
         
         subtitle = ctk.CTkLabel(
             logo_frame, text="Open Source Gaming Optimizer",
-            font=("Segoe UI", 10), text_color="#666666"
+            font=("Segoe UI", 10), text_color="#666666", height=16
         )
         subtitle.pack()
         
@@ -354,27 +433,27 @@ class OpenGameBoostApp:
             corner_radius=10,
             command=self._toggle_game_mode
         )
-        self.game_mode_btn.pack(pady=(8, 15))
+        self.game_mode_btn.pack(pady=(14, 8))
         
         # Status indicator
         self.status_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
-        self.status_frame.pack(pady=(0, 20))
+        self.status_frame.pack(pady=(0, 14))
         
         self.status_indicator = ctk.CTkLabel(
             self.status_frame, text="●", font=("Segoe UI", 14),
-            text_color="#666666"
+            text_color="#666666", height=20
         )
         self.status_indicator.pack(side="left", padx=(0, 8))
         
         self.status_text = ctk.CTkLabel(
             self.status_frame, text="Ready",
-            font=("Segoe UI", 12), text_color="#888888"
+            font=("Segoe UI", 12), text_color="#888888", height=20
         )
         self.status_text.pack(side="left")
         
         # === TWO COLUMN LAYOUT FOR TOGGLES ===
         columns_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
-        columns_frame.pack(fill="x", pady=(10, 15))
+        columns_frame.pack(fill="x")
         columns_frame.grid_columnconfigure((0, 1), weight=1)
         
         # --- LEFT COLUMN: GAME MODE MODULES ---
@@ -382,11 +461,13 @@ class OpenGameBoostApp:
         left_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         
         left_header = ctk.CTkFrame(left_frame, fg_color="transparent")
-        left_header.pack(fill="x", padx=15, pady=(12, 8))
+        left_header.pack(fill="x", padx=15, pady=(10, 6))
 
+        # Same height as the link button, and as the ADVANCED title, so the
+        # toggle rows of both columns line up
         left_title = ctk.CTkLabel(
             left_header, text="GAME MODE",
-            font=("Segoe UI", 9, "bold"), text_color="#666666"
+            font=("Segoe UI", 9, "bold"), text_color="#666666", height=20
         )
         left_title.pack(side="left")
 
@@ -440,9 +521,9 @@ class OpenGameBoostApp:
         
         right_title = ctk.CTkLabel(
             right_frame, text="ADVANCED",
-            font=("Segoe UI", 9, "bold"), text_color="#666666"
+            font=("Segoe UI", 9, "bold"), text_color="#666666", height=20
         )
-        right_title.pack(anchor="w", padx=15, pady=(12, 8))
+        right_title.pack(anchor="w", padx=15, pady=(10, 6))
         
         # Toggle: Power Optimization
         self.power_opt_var = self._setting_var("high_performance_power", True)
@@ -482,42 +563,42 @@ class OpenGameBoostApp:
         
         # === SYSTEM INFO SECTION ===
         info_frame = ctk.CTkFrame(main_frame, fg_color="#12121e", corner_radius=10)
-        info_frame.pack(fill="x", pady=(15, 10))
+        info_frame.pack(fill="x", pady=(10, 0))
         info_frame.grid_columnconfigure((0, 1, 2), weight=1)
         
         # Memory info
         self.mem_label = ctk.CTkLabel(
             info_frame, text="Memory: --", font=("Segoe UI", 10),
-            text_color="#888888"
+            text_color="#888888", height=20
         )
-        self.mem_label.grid(row=0, column=0, padx=10, pady=10)
+        self.mem_label.grid(row=0, column=0, padx=10, pady=6)
         
         # Power info
         self.power_label = ctk.CTkLabel(
             info_frame, text="Power: --", font=("Segoe UI", 10),
-            text_color="#888888"
+            text_color="#888888", height=20
         )
-        self.power_label.grid(row=0, column=1, padx=10, pady=10)
+        self.power_label.grid(row=0, column=1, padx=10, pady=6)
         
         # System type
         self.system_label = ctk.CTkLabel(
             info_frame, text="System: --", font=("Segoe UI", 10),
-            text_color="#888888"
+            text_color="#888888", height=20
         )
-        self.system_label.grid(row=0, column=2, padx=10, pady=10)
+        self.system_label.grid(row=0, column=2, padx=10, pady=6)
         
         # Update system info
         self._update_system_info()
         
         # === FOOTER ===
         footer = ctk.CTkFrame(main_frame, fg_color="transparent")
-        footer.pack(side="bottom", fill="x", pady=(10, 0))
+        footer.pack(side="bottom", fill="x", pady=(12, 0))
         
         # Copy specs button
         specs_btn = ctk.CTkButton(
             footer,
             text="📋 Copy System Specs",
-            width=200, height=35,
+            width=200, height=32,
             font=("Segoe UI", 11),
             fg_color="transparent",
             hover_color="#1a1a2e",
@@ -526,11 +607,11 @@ class OpenGameBoostApp:
             border_color="#333344",
             command=self._copy_specs
         )
-        specs_btn.pack(pady=(0, 10))
+        specs_btn.pack(pady=(0, 6))
         
         version_label = ctk.CTkLabel(
             footer, text=f"v{self.VERSION} • Open Source • MIT License",
-            font=("Segoe UI", 9), text_color="#444444"
+            font=("Segoe UI", 9), text_color="#444444", height=16
         )
         version_label.pack()
     
@@ -539,7 +620,7 @@ class OpenGameBoostApp:
                                     command: callable = None, desc: str = None):
         """Create a compact toggle row with title and optional description."""
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=15, pady=(0, 12 if last else 5))
+        row.pack(fill="x", padx=15, pady=(0, 12 if last else 8))
         
         text_frame = ctk.CTkFrame(row, fg_color="transparent")
         text_frame.pack(side="left", fill="x", expand=True)
@@ -547,7 +628,7 @@ class OpenGameBoostApp:
         title_label = ctk.CTkLabel(
             text_frame, text=title,
             font=("Segoe UI", 11), text_color="#ffffff",
-            anchor="w"
+            anchor="w", height=18
         )
         title_label.pack(anchor="w")
         
@@ -555,7 +636,7 @@ class OpenGameBoostApp:
             desc_label = ctk.CTkLabel(
                 text_frame, text=desc,
                 font=("Segoe UI", 8), text_color="#555555",
-                anchor="w"
+                anchor="w", height=14
             )
             desc_label.pack(anchor="w")
         
